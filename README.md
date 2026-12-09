@@ -1,5 +1,8 @@
 # thai-meeting-transcribe — ปลั๊กอิน Claude Code ถอดเสียงประชุมภาษาไทย
 
+เวอร์ชันล่าสุด: [v0.3.1](https://github.com/Jakkaphan-Chalongdej/speech-to-text/releases/tag/v0.3.1)
+· [รีลีสทั้งหมด](https://github.com/Jakkaphan-Chalongdej/speech-to-text/releases)
+
 ส่งไฟล์เสียงหรือวิดีโอการประชุมให้ Claude Code แล้วจะได้สองไฟล์:
 
 - `ชื่อไฟล์.txt` เป็นข้อความถอดเสียงทั้งหมด มีเวลากำกับทุกบรรทัด เช่น `[00:12:34] ...` เพื่อเอาไปใช้ต่อได้
@@ -32,6 +35,11 @@
 
 แค่นี้ก็ใช้ได้แล้ว ครั้งแรกที่สั่งถอดเสียง ถ้าเครื่องยังไม่มี `uv` (ตัวจัดการ Python ที่ปลั๊กอินใช้)
 Claude จะขออนุญาตแล้วติดตั้งให้เอง ไม่ต้องติดตั้ง Python หรือ ffmpeg เอง
+
+มีอะไรใหม่ในแต่ละเวอร์ชัน ดูได้ที่
+[หน้ารีลีส](https://github.com/Jakkaphan-Chalongdej/speech-to-text/releases)
+(เวอร์ชันล่าสุด [v0.3.1](https://github.com/Jakkaphan-Chalongdej/speech-to-text/releases/tag/v0.3.1)
+เพิ่มการใช้ GPU NVIDIA บน Windows และทำให้หยุดงานกลางทางได้ปลอดภัย)
 
 ### ถ้าอยากติดตั้ง `uv` เอง (หรือ Claude ติดตั้งให้ไม่สำเร็จ)
 
@@ -90,7 +98,7 @@ powershell -ExecutionPolicy ByPass -c "irm https://astral.sh/uv/install.ps1 | ie
 ## สถานะการทดสอบ
 
 - macOS (Apple M5): ทดสอบกับเสียงประชุมภาษาไทยจริง 36 นาที ทั้งการถอดเสียง การทำต่อจากจุดค้าง และการไม่เขียนทับไฟล์ที่มีอยู่
-- macOS (Apple M5), v0.3.1: ทดสอบกับคลิปประชุมจริง 20 วินาทีและ 3 นาที ผ่านทุกข้อ
+- macOS (Apple M5), [v0.3.1](https://github.com/Jakkaphan-Chalongdej/speech-to-text/releases/tag/v0.3.1): ทดสอบกับคลิปประชุมจริง 20 วินาทีและ 3 นาที ผ่านทุกข้อ
   - ใช้ GPU ของ Mac (MPS) อัตโนมัติ: คลิป 20 วิ ถอดเสร็จใน 7 วิ ส่วน `--device cpu` ใช้ 26 วิ ข้อความต่างกันคำเดียว
   - รันซ้ำไฟล์ที่ถอดจบแล้ว แจ้งว่าเสร็จแล้วและไม่ถอดใหม่
   - ไฟล์ `.transcribe.lock` ถูกสร้างระหว่างรันและหายไปเองเมื่อจบงาน ถ้ามี lock ที่ยังสดอยู่แล้วสั่งรันไฟล์เดิม จะถูกปฏิเสธด้วย exit 3
