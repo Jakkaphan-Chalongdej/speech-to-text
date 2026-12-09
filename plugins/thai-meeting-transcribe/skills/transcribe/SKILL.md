@@ -81,13 +81,14 @@ The default model is Typhoon Whisper Turbo, a Thai fine-tune. It was far more ac
 real Thai meetings than plain Whisper at the same speed. The device is picked automatically:
 NVIDIA GPU, then the Apple GPU on Apple Silicon Macs, then CPU.
 
-On a machine with an NVIDIA GPU (typically Windows), the script needs the CUDA 12 runtime
-that Windows doesn't ship, so on the first such run it downloads two pip packages
-(cuBLAS + cuDNN, about 1 GB) through uv and re-runs itself with them. You will see
-`[transcribe] NVIDIA GPU found; adding the CUDA 12 runtime...` in the output. It happens once,
-only on machines that really have an NVIDIA GPU, and needs no CUDA Toolkit install. Say this
-to the user before waiting, so the extra download is not a surprise. If the GPU still fails,
-the script says so and continues on CPU by itself.
+On a machine with an NVIDIA GPU (Windows or Linux), the script needs the CUDA 12 runtime
+that Windows doesn't ship, so it pulls two pip packages (cuBLAS + cuDNN, about 1.2 GB, roughly
+3 GB on disk once unpacked) through uv and starts itself again with them. You will see
+`[transcribe] NVIDIA GPU found; starting again with the CUDA 12 runtime...` in the output.
+The download happens only the first time and only on machines that really have an NVIDIA GPU;
+that message, and the restart, happen on every GPU run. No CUDA Toolkit install is needed.
+Tell the user about the extra download before you wait, so it is not a surprise. If the GPU
+still fails, the script says so and continues on CPU by itself.
 
 Optional flags:
 - `--model large-v3-turbo` for plain Whisper. Use it only if the meeting is mostly not in Thai,
@@ -98,11 +99,11 @@ Optional flags:
 
 Before you wait, tell the user what to expect:
 - The first run downloads Python packages and the model (about 1.6 GB), which takes a few minutes,
-  plus about 1 GB more for the CUDA runtime on a PC with an NVIDIA GPU.
+  plus about 1.2 GB more for the CUDA runtime on a PC with an NVIDIA GPU.
 - Time per hour of audio, roughly:
   - Apple Silicon Mac: about 30 minutes.
   - PC without an NVIDIA GPU: 30–60 minutes or more.
-  - PC with a working NVIDIA GPU: much faster, roughly 5-10 minutes.
+  - PC with a working NVIDIA GPU: much faster, but no figure has been measured yet.
 - If the run gets interrupted, running the same command again resumes where it stopped.
 
 Then wait for the background-task notification. Don't poll in a loop. If the user
@@ -112,11 +113,17 @@ asks how it is going, read the tail of the task output: progress lines look like
 ### When the script exits
 
 - `[transcribe] DONE output=...` means success. Continue to step 4.
-- Exit code 3 (conflict) has two causes:
+- Exit code 130 means the run was stopped (Ctrl-C or a kill). The transcript is intact;
+  running the same command again carries on from where it stopped.
+- Exit code 3 (conflict) has three causes:
   - A `.txt` with that name exists that the tool didn't create. Ask the user whether
     to choose another name (`--output`) or overwrite it (`--force`). Never pick `--force` yourself.
   - The transcript was started with a different model. Ask the user whether to resume
     with the original model or start over with `--force`.
+  - Another run is still writing that transcript (the message names its pid). A `.transcribe.lock`
+    file next to the transcript says so. Wait for that run, or stop it, then run again. Never
+    work around this with `--output` to a second file unless the user asks: two runs on one
+    transcript corrupt it. A lock from a run that died stops counting after 3 minutes.
 - An install error that mentions `ctranslate2` and `win_arm64` (or another platform tag) means
   the machine isn't supported. Explain it as in step 1b instead of showing the raw error.
 - Other errors: show the user the last lines of the output and explain them in plain words.

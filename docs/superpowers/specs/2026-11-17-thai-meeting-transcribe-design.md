@@ -182,3 +182,33 @@ not a device-selection problem.
 - **No effect on Mac or on PCs without an NVIDIA GPU**: `ensure_cuda_runtime()` returns at once
   on darwin and with `--device cpu`/`mps`, and downloads nothing when no GPU is found. If the
   GPU still fails to initialise, the existing warm-up check falls back to CPU as before.
+
+## v0.3.1 changes (2026-12-09): hardening the re-run, from review of v0.3.0
+
+An independent review of v0.3.0 found that the re-run introduced a second process without
+the care a second process needs.
+
+- **Stopping the run now stops the worker.** `subprocess.run` forwards no signals, so a
+  `kill -TERM` on the parent (which is what stopping a background task does) left the child
+  transcribing. A later "resume" run would then truncate and rewrite files the orphan was
+  still appending to, interleaving lines and corrupting the state file. `run_child()` uses
+  Popen, forwards SIGTERM/SIGINT/SIGHUP/SIGBREAK, terminates the child in a `finally`, and
+  reports a signal death as 128+N rather than a negative code. Verified by killing the parent
+  and watching the child's log stop.
+- **A lock file makes two writers impossible**, whatever happens to a process:
+  `<name>.transcribe.lock` holds the pid and a heartbeat refreshed every 30 s, and a run that
+  finds a lock younger than 180 s refuses with exit 3. Only the heartbeat is checked, never
+  the pid, because pids get reused and this has to behave the same on Windows.
+- **Stopping prints one line, not two tracebacks.** `main()` catches KeyboardInterrupt, and
+  SIGTERM is turned into a normal exit so the lock is released on the way out.
+- **The CUDA download now happens after the cheap checks.** `ensure_cuda_runtime()` moved from
+  `main()` into `transcribe()`, past the missing-input, output-collision, conflict, done and
+  lock checks: a typo'd filename no longer costs 1.2 GB.
+- **`nvidia_lib_dirs()` requires both wheels**; with only one it returned a non-empty list, and
+  the caller read that as "the runtime is ready" and silently fell back to CPU.
+- **Linux preloads only `libcublas`, `libcublasLt` and `libcudnn`**, not every `.so` in both
+  wheels; cuDNN's precompiled-engine libraries are hundreds of megabytes and it loads them
+  itself when it needs them.
+- **Docs corrected**: the wheels are ~1.2 GB compressed and ~3 GB unpacked, the restart happens
+  on every GPU run (only the download is once), the unmeasured "5-10 minutes" claim is gone,
+  and Linux is named alongside Windows, which is what the code actually does.

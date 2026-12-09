@@ -5,7 +5,6 @@ Run:  uv run --with pytest --with faster-whisper pytest tests -q
 
 import importlib.util
 import json
-import subprocess
 from pathlib import Path
 
 import pytest
@@ -185,15 +184,15 @@ def test_ensure_cuda_runtime_does_nothing_when_runtime_is_present(monkeypatch):
 def test_ensure_cuda_runtime_reruns_through_uv_with_the_cuda_wheels(monkeypatch):
     calls = {}
 
-    def fake_run(cmd, env=None, **kw):
+    def fake_run(cmd, env):
         calls["cmd"], calls["env"] = cmd, env
-        return subprocess.CompletedProcess(cmd, 7)
+        return 7
 
     monkeypatch.setattr(t.sys, "platform", "win32")
     monkeypatch.setattr(t, "register_cuda_runtime", lambda: False)
     monkeypatch.setattr(t, "has_nvidia_gpu", lambda: True)
     monkeypatch.setattr(t, "find_uv", lambda: "/bin/uv")
-    monkeypatch.setattr(t.subprocess, "run", fake_run)
+    monkeypatch.setattr(t, "run_child", fake_run)
     monkeypatch.delenv(t.CUDA_BOOTSTRAP_ENV, raising=False)
 
     with pytest.raises(SystemExit) as exc:
@@ -203,7 +202,8 @@ def test_ensure_cuda_runtime_reruns_through_uv_with_the_cuda_wheels(monkeypatch)
     assert calls["cmd"][:2] == ["/bin/uv", "run"]
     assert calls["cmd"].count("--with") == len(t.CUDA_RUNTIME_PACKAGES)
     assert "nvidia-cudnn-cu12>=9,<10" in calls["cmd"]
-    assert calls["cmd"][-2:] == ["--device", "cuda"]
+    assert calls["cmd"][-3:] == ["meeting.m4a", "--device", "cuda"]
+    assert calls["cmd"][-4].endswith("transcribe.py")
     assert calls["env"][t.CUDA_BOOTSTRAP_ENV] == "1"
 
 
@@ -230,6 +230,185 @@ def test_auto_tries_mps_only_on_apple_silicon(monkeypatch):
     assert t.candidate_devices("auto")[-2:] == ["mps", "cpu"]
     monkeypatch.setattr(t, "is_apple_silicon", lambda: False)
     assert "mps" not in t.candidate_devices("auto")
+
+
+# --------------------------------------------------- CUDA runtime loading ---
+
+def test_nvidia_lib_dirs_needs_both_packages(monkeypatch, tmp_path):
+    class Spec:
+        def __init__(self, path):
+            self.submodule_search_locations = [str(path)]
+
+    (tmp_path / "cublas" / "bin").mkdir(parents=True)
+
+    def only_cublas(mod):
+        return Spec(tmp_path / "cublas") if mod == "nvidia.cublas" else None
+
+    monkeypatch.setattr(t.importlib.util, "find_spec", only_cublas)
+    assert t.nvidia_lib_dirs() == []
+    assert t.register_cuda_runtime() is False
+
+
+def test_register_cuda_runtime_adds_dll_dirs_on_windows(monkeypatch, tmp_path):
+    added = []
+    monkeypatch.setattr(t.sys, "platform", "win32")
+    monkeypatch.setattr(t.os, "add_dll_directory", added.append, raising=False)
+    monkeypatch.setenv("PATH", "C:\\already")
+    monkeypatch.setattr(t, "nvidia_lib_dirs", lambda: [tmp_path / "cublas" / "bin",
+                                                       tmp_path / "cudnn" / "bin"])
+    assert t.register_cuda_runtime() is True
+    assert added == [str(tmp_path / "cublas" / "bin"), str(tmp_path / "cudnn" / "bin")]
+    assert t.os.environ["PATH"].startswith(str(tmp_path / "cublas" / "bin"))
+    assert t.os.environ["PATH"].endswith("C:\\already")
+
+
+def test_register_cuda_runtime_preloads_only_what_ctranslate2_needs(monkeypatch, tmp_path):
+    import ctypes
+
+    for name in ("libcublas.so.12", "libcublasLt.so.12", "libcudnn.so.9",
+                 "libcudnn_engines_precompiled.so.9", "libnvrtc.so.12"):
+        (tmp_path / name).touch()
+    loaded = []
+    monkeypatch.setattr(t.sys, "platform", "linux")
+    monkeypatch.setattr(t, "nvidia_lib_dirs", lambda: [tmp_path])
+    monkeypatch.setattr(ctypes, "CDLL", lambda path, mode=0: loaded.append(Path(path).name))
+    assert t.register_cuda_runtime() is True
+    assert sorted(loaded) == ["libcublas.so.12", "libcublasLt.so.12", "libcudnn.so.9"]
+
+
+# ------------------------------------------------------------- re-run child ---
+
+class FakeProc:
+    def __init__(self, rc, alive_after_wait=False):
+        self.rc, self.alive = rc, alive_after_wait
+        self.returncode, self.signals, self.killed = None, [], False
+
+    def wait(self, timeout=None):
+        if not self.alive:
+            self.returncode = self.rc
+        return self.returncode
+
+    def poll(self):
+        return self.returncode
+
+    def send_signal(self, sig):
+        self.signals.append(sig)
+        self.alive = False
+        self.returncode = self.rc
+
+    def kill(self):
+        self.killed = True
+        self.alive = False
+        self.returncode = self.rc
+
+
+def test_run_child_reports_a_signal_death_like_a_shell(monkeypatch):
+    proc = FakeProc(-9)
+    monkeypatch.setattr(t.subprocess, "Popen", lambda *a, **k: proc)
+    assert t.run_child(["uv", "run"], {}) == 137
+
+
+def test_run_child_never_leaves_the_child_running(monkeypatch):
+    proc = FakeProc(0, alive_after_wait=True)
+    monkeypatch.setattr(t.subprocess, "Popen", lambda *a, **k: proc)
+    assert t.run_child(["uv", "run"], {}) == 0
+    assert proc.signals == [t.signal.SIGTERM]
+    assert not proc.killed
+
+
+# -------------------------------------------------------------------- locks ---
+
+def test_lock_is_active_only_while_it_is_refreshed():
+    import time as _time
+
+    assert t.lock_is_active(None) is False
+    assert t.lock_is_active({}) is False
+    assert t.lock_is_active({"heartbeat": "not a number"}) is False
+    assert t.lock_is_active({"heartbeat": _time.time()}) is True
+    assert t.lock_is_active({"heartbeat": _time.time() - t.LOCK_STALE_SECONDS - 1}) is False
+
+
+def test_lock_roundtrip(tmp_path):
+    lpath = t.lock_path_for(tmp_path / "m.txt")
+    assert lpath.name == "m.transcribe.lock"
+    t.write_lock(lpath, pid=4242)
+    assert t.read_lock(lpath)["pid"] == 4242
+    assert t.lock_is_active(t.read_lock(lpath)) is True
+    t.release_lock(lpath)
+    assert t.read_lock(lpath) is None
+    t.release_lock(lpath)  # releasing twice is not an error
+
+
+def _args(**kw):
+    import argparse
+
+    base = dict(input="x.m4a", output=None, model=t.DEFAULT_MODEL, revision=None,
+                language="th", device="auto", threads=0, window=15.0,
+                no_filter=False, force=False)
+    base.update(kw)
+    return argparse.Namespace(**base)
+
+
+def test_a_missing_input_costs_no_cuda_download(monkeypatch, tmp_path):
+    monkeypatch.setattr(t, "ensure_cuda_runtime",
+                        lambda *a: pytest.fail("must check the input first"))
+    assert t.transcribe(_args(input=str(tmp_path / "nope.m4a")), []) == t.EXIT_USAGE
+
+
+def test_an_already_complete_transcript_costs_no_cuda_download(monkeypatch, tmp_path):
+    src = tmp_path / "m.m4a"; src.write_bytes(b"x")
+    out = tmp_path / "m.txt"; out.write_text("[00:00:00] hi\n", encoding="utf-8")
+    t.save_state(t.state_path_for(out), {"model": t.DEFAULT_MODEL, "complete": True})
+    monkeypatch.setattr(t, "ensure_cuda_runtime",
+                        lambda *a: pytest.fail("nothing left to transcribe"))
+    assert t.transcribe(_args(input=str(src)), []) == t.EXIT_OK
+
+
+def test_a_second_run_refuses_while_the_first_is_working(monkeypatch, tmp_path):
+    src = tmp_path / "m.m4a"; src.write_bytes(b"x")
+    t.write_lock(t.lock_path_for(tmp_path / "m.txt"), pid=999999)
+    monkeypatch.setattr(t, "ensure_cuda_runtime",
+                        lambda *a: pytest.fail("must refuse before any work"))
+    assert t.transcribe(_args(input=str(src)), []) == t.EXIT_CONFLICT
+
+
+def test_a_stale_lock_is_taken_over_and_released(monkeypatch, tmp_path):
+    src = tmp_path / "m.m4a"; src.write_bytes(b"x")
+    lpath = t.lock_path_for(tmp_path / "m.txt")
+    lpath.write_text(json.dumps({"pid": 1, "heartbeat": 0}), encoding="utf-8")
+    held = {}
+    monkeypatch.setattr(t, "ensure_cuda_runtime", lambda *a: None)
+    def record(*a):
+        held["lock"] = t.read_lock(lpath)
+        return t.EXIT_OK
+
+    monkeypatch.setattr(t, "transcribe_audio", record)
+    assert t.transcribe(_args(input=str(src)), []) == t.EXIT_OK
+    assert held["lock"]["pid"] == t.os.getpid()
+    assert not lpath.exists()
+
+
+def test_the_lock_is_released_even_when_the_run_fails(monkeypatch, tmp_path):
+    src = tmp_path / "m.m4a"; src.write_bytes(b"x")
+    lpath = t.lock_path_for(tmp_path / "m.txt")
+
+    def boom(*a):
+        raise RuntimeError("no usable device")
+
+    monkeypatch.setattr(t, "ensure_cuda_runtime", lambda *a: None)
+    monkeypatch.setattr(t, "transcribe_audio", boom)
+    with pytest.raises(RuntimeError):
+        t.transcribe(_args(input=str(src)), [])
+    assert not lpath.exists()
+
+
+def test_stopping_the_run_says_so_instead_of_a_traceback(monkeypatch, capsys):
+    def interrupt(*a):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(t, "transcribe", interrupt)
+    assert t.main(["m.m4a"]) == t.EXIT_INTERRUPTED
+    assert "stopped" in capsys.readouterr().out
 
 
 def test_default_model_is_pinned():
