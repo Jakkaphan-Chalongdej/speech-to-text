@@ -16,6 +16,9 @@ Usage:
     uv run transcribe.py <input-file> [--output OUT.txt] [--model NAME]
                          [--language th] [--device auto|cpu|cuda|mps] [--force]
 
+On an NVIDIA machine the CUDA 12 runtime (cuBLAS + cuDNN) is fetched through uv
+on first use, because Windows does not ship it; see ensure_cuda_runtime.
+
 Default model: Typhoon Whisper Turbo (typhoon-ai, MIT), Thai fine-tune of
 whisper-large-v3-turbo, in the CTranslate2 format faster-whisper needs. On a
 real Thai meeting it was far more accurate than plain large-v3-turbo at the
@@ -29,9 +32,12 @@ Files produced next to the output:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import os
 import re
+import shutil
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -43,6 +49,12 @@ STATE_VERSION = 1
 # an exact commit so the downloaded weights can never change underneath users.
 DEFAULT_MODEL = "sub247/typhoon-whisper-turbo-ct2"
 DEFAULT_MODEL_REVISION = "3322777153e1f149aa2c1988db6b460c1621753c"
+
+# CUDA 12 runtime that ctranslate2 needs for an NVIDIA GPU (cuBLAS 12 + cuDNN 9).
+# Windows ships neither, so they are fetched as pip wheels when a GPU is found.
+CUDA_RUNTIME_PACKAGES = ("nvidia-cublas-cu12>=12,<13", "nvidia-cudnn-cu12>=9,<10")
+# Set on the re-run that already has those wheels, so it never re-runs again.
+CUDA_BOOTSTRAP_ENV = "TRANSCRIBE_CUDA_RUNTIME_READY"
 
 # Exit codes
 EXIT_OK = 0
@@ -227,6 +239,123 @@ def is_apple_silicon() -> bool:
     return sys.platform == "darwin" and platform.machine() == "arm64"
 
 
+def has_nvidia_gpu() -> bool:
+    """True when this machine has an NVIDIA GPU with a working driver.
+
+    ctranslate2 counts CUDA devices through the driver, which answers on any
+    machine that has the NVIDIA driver installed, with or without a CUDA
+    toolkit. nvidia-smi is the fallback, for the case where ctranslate2 itself
+    cannot be imported yet.
+    """
+    if sys.platform == "darwin":
+        return False
+    try:
+        import ctranslate2
+
+        if ctranslate2.get_cuda_device_count() > 0:
+            return True
+    except Exception:
+        pass
+    smi = shutil.which("nvidia-smi")
+    if not smi:
+        return False
+    try:
+        out = subprocess.run([smi, "-L"], capture_output=True, text=True, timeout=20)
+        return out.returncode == 0 and "GPU" in out.stdout
+    except Exception:
+        return False
+
+
+def nvidia_lib_dirs() -> list[Path]:
+    """Library folders of the CUDA runtime wheels, if those are installed."""
+    dirs = []
+    for mod in ("nvidia.cublas", "nvidia.cudnn"):
+        try:
+            spec = importlib.util.find_spec(mod)
+        except Exception:
+            spec = None
+        if not spec or not spec.submodule_search_locations:
+            continue
+        root = Path(list(spec.submodule_search_locations)[0])
+        dirs += [d for d in (root / "bin", root / "lib") if d.is_dir()]
+    return dirs
+
+
+def register_cuda_runtime() -> bool:
+    """Make a pip-installed CUDA runtime loadable, and say whether one was found.
+
+    Windows: the DLLs sit in the wheels' bin folders, which are not searched by
+    default, so they are added to this process's DLL search path. Linux: the
+    libraries are loaded now, so the dynamic linker already has them when
+    ctranslate2 is imported later.
+    """
+    dirs = nvidia_lib_dirs()
+    if not dirs:
+        return False
+    if sys.platform == "win32":
+        for d in dirs:
+            try:
+                os.add_dll_directory(str(d))
+            except Exception:
+                pass
+        os.environ["PATH"] = os.pathsep.join([str(d) for d in dirs]
+                                             + [os.environ.get("PATH", "")])
+    else:
+        import ctypes
+
+        for d in dirs:
+            for lib in sorted(d.glob("lib*.so*")):
+                try:
+                    ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                except OSError:
+                    pass
+    return True
+
+
+def find_uv() -> str | None:
+    """Path of the uv that runs this script, for re-running it with more packages."""
+    home = Path.home() / ".local" / "bin"
+    for cand in (os.environ.get("UV"), shutil.which("uv"),
+                 str(home / "uv.exe"), str(home / "uv")):
+        if cand and Path(cand).is_file():
+            return cand
+    return None
+
+
+def ensure_cuda_runtime(device: str, argv: list[str]) -> None:
+    """Fetch the CUDA 12 runtime on an NVIDIA machine, then re-run this script with it.
+
+    ctranslate2 needs cuBLAS 12 and cuDNN 9 next to it. Windows has neither out
+    of the box, so without this the GPU load fails and the run drops to CPU.
+    The two pip wheels are about 1 GB, so they are only fetched on a machine
+    that really has an NVIDIA GPU; uv caches them, so this happens once.
+    """
+    if device not in ("auto", "cuda") or sys.platform == "darwin":
+        return
+    if register_cuda_runtime() or os.environ.get(CUDA_BOOTSTRAP_ENV):
+        return
+    if not has_nvidia_gpu():
+        return
+    uv = find_uv()
+    if not uv:
+        print("[transcribe] NVIDIA GPU found, but uv could not be located to add the "
+              "CUDA runtime; continuing on CPU", flush=True)
+        return
+    print("[transcribe] NVIDIA GPU found; adding the CUDA 12 runtime it needs "
+          "(cuBLAS + cuDNN, about 1 GB, downloaded once)", flush=True)
+    cmd = [uv, "run"]
+    for pkg in CUDA_RUNTIME_PACKAGES:
+        cmd += ["--with", pkg]
+    cmd += [str(Path(__file__).resolve()), *argv]
+    try:
+        proc = subprocess.run(cmd, env={**os.environ, CUDA_BOOTSTRAP_ENV: "1"})
+    except OSError as e:
+        print(f"[transcribe] could not add the CUDA runtime ({e}); continuing on CPU",
+              flush=True)
+        return
+    raise SystemExit(proc.returncode)
+
+
 def candidate_devices(device: str) -> list[str]:
     """Devices to try in order. CPU is always the last resort.
 
@@ -236,13 +365,8 @@ def candidate_devices(device: str) -> list[str]:
     if device != "auto":
         return [device] if device == "cpu" else [device, "cpu"]
     devices = []
-    try:
-        import ctranslate2
-
-        if ctranslate2.get_cuda_device_count() > 0:
-            devices.append("cuda")
-    except Exception:
-        pass
+    if has_nvidia_gpu():
+        devices.append("cuda")
     if is_apple_silicon():
         devices.append("mps")
     return devices + ["cpu"]
@@ -409,6 +533,7 @@ def main(argv: list[str] | None = None) -> int:
                    help="keep raw Whisper text (no repeat/foreign-script cleanup)")
     p.add_argument("--force", action="store_true", help="discard any existing transcript and start over")
     args = p.parse_args(argv)
+    ensure_cuda_runtime(args.device, list(argv) if argv is not None else sys.argv[1:])
     return transcribe(args)
 
 

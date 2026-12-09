@@ -81,6 +81,14 @@ The default model is Typhoon Whisper Turbo, a Thai fine-tune. It was far more ac
 real Thai meetings than plain Whisper at the same speed. The device is picked automatically:
 NVIDIA GPU, then the Apple GPU on Apple Silicon Macs, then CPU.
 
+On a machine with an NVIDIA GPU (typically Windows), the script needs the CUDA 12 runtime
+that Windows doesn't ship, so on the first such run it downloads two pip packages
+(cuBLAS + cuDNN, about 1 GB) through uv and re-runs itself with them. You will see
+`[transcribe] NVIDIA GPU found; adding the CUDA 12 runtime...` in the output. It happens once,
+only on machines that really have an NVIDIA GPU, and needs no CUDA Toolkit install. Say this
+to the user before waiting, so the extra download is not a surprise. If the GPU still fails,
+the script says so and continues on CPU by itself.
+
 Optional flags:
 - `--model large-v3-turbo` for plain Whisper. Use it only if the meeting is mostly not in Thai,
   and pass `--language` too.
@@ -89,11 +97,12 @@ Optional flags:
 - `--force` starts over and discards the existing transcript.
 
 Before you wait, tell the user what to expect:
-- The first run downloads Python packages and the model (about 1.6 GB), which takes a few minutes.
+- The first run downloads Python packages and the model (about 1.6 GB), which takes a few minutes,
+  plus about 1 GB more for the CUDA runtime on a PC with an NVIDIA GPU.
 - Time per hour of audio, roughly:
   - Apple Silicon Mac: about 30 minutes.
   - PC without an NVIDIA GPU: 30–60 minutes or more.
-  - PC with a working NVIDIA GPU: much faster.
+  - PC with a working NVIDIA GPU: much faster, roughly 5-10 minutes.
 - If the run gets interrupted, running the same command again resumes where it stopped.
 
 Then wait for the background-task notification. Don't poll in a loop. If the user
