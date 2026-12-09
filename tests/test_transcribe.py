@@ -5,7 +5,10 @@ Run:  uv run --with pytest --with faster-whisper pytest tests -q
 
 import importlib.util
 import json
+import subprocess
 from pathlib import Path
+
+import pytest
 
 SCRIPT = (
     Path(__file__).resolve().parents[1]
@@ -144,7 +147,85 @@ def test_candidate_devices_always_end_with_cpu():
     assert t.candidate_devices("auto")[-1] == "cpu"
 
 
+def test_auto_tries_cuda_when_an_nvidia_gpu_is_there(monkeypatch):
+    monkeypatch.setattr(t, "is_apple_silicon", lambda: False)
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: True)
+    assert t.candidate_devices("auto") == ["cuda", "cpu"]
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: False)
+    assert t.candidate_devices("auto") == ["cpu"]
+
+
+def test_no_nvidia_gpu_on_mac(monkeypatch):
+    monkeypatch.setattr(t.sys, "platform", "darwin")
+    assert t.has_nvidia_gpu() is False
+
+
+def test_register_cuda_runtime_false_without_wheels(monkeypatch):
+    monkeypatch.setattr(t, "nvidia_lib_dirs", lambda: [])
+    assert t.register_cuda_runtime() is False
+
+
+def test_ensure_cuda_runtime_skips_cpu_and_mac(monkeypatch):
+    def boom():
+        raise AssertionError("must not look for a GPU")
+
+    monkeypatch.setattr(t, "register_cuda_runtime", boom)
+    t.ensure_cuda_runtime("cpu", [])
+    t.ensure_cuda_runtime("mps", [])
+    monkeypatch.setattr(t.sys, "platform", "darwin")
+    t.ensure_cuda_runtime("auto", [])
+
+
+def test_ensure_cuda_runtime_does_nothing_when_runtime_is_present(monkeypatch):
+    monkeypatch.setattr(t, "register_cuda_runtime", lambda: True)
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: pytest.fail("should not be reached"))
+    t.ensure_cuda_runtime("auto", [])
+
+
+def test_ensure_cuda_runtime_reruns_through_uv_with_the_cuda_wheels(monkeypatch):
+    calls = {}
+
+    def fake_run(cmd, env=None, **kw):
+        calls["cmd"], calls["env"] = cmd, env
+        return subprocess.CompletedProcess(cmd, 7)
+
+    monkeypatch.setattr(t.sys, "platform", "win32")
+    monkeypatch.setattr(t, "register_cuda_runtime", lambda: False)
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(t, "find_uv", lambda: "/bin/uv")
+    monkeypatch.setattr(t.subprocess, "run", fake_run)
+    monkeypatch.delenv(t.CUDA_BOOTSTRAP_ENV, raising=False)
+
+    with pytest.raises(SystemExit) as exc:
+        t.ensure_cuda_runtime("auto", ["meeting.m4a", "--device", "cuda"])
+
+    assert exc.value.code == 7
+    assert calls["cmd"][:2] == ["/bin/uv", "run"]
+    assert calls["cmd"].count("--with") == len(t.CUDA_RUNTIME_PACKAGES)
+    assert "nvidia-cudnn-cu12>=9,<10" in calls["cmd"]
+    assert calls["cmd"][-2:] == ["--device", "cuda"]
+    assert calls["env"][t.CUDA_BOOTSTRAP_ENV] == "1"
+
+
+def test_ensure_cuda_runtime_does_not_rerun_itself_twice(monkeypatch):
+    monkeypatch.setattr(t, "register_cuda_runtime", lambda: False)
+    monkeypatch.setenv(t.CUDA_BOOTSTRAP_ENV, "1")
+    monkeypatch.setattr(t, "find_uv", lambda: pytest.fail("should not re-run"))
+    t.ensure_cuda_runtime("auto", [])
+
+
+def test_ensure_cuda_runtime_falls_back_to_cpu_without_uv(monkeypatch, capsys):
+    monkeypatch.setattr(t.sys, "platform", "win32")
+    monkeypatch.setattr(t, "register_cuda_runtime", lambda: False)
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: True)
+    monkeypatch.setattr(t, "find_uv", lambda: None)
+    monkeypatch.delenv(t.CUDA_BOOTSTRAP_ENV, raising=False)
+    t.ensure_cuda_runtime("auto", [])
+    assert "CPU" in capsys.readouterr().out
+
+
 def test_auto_tries_mps_only_on_apple_silicon(monkeypatch):
+    monkeypatch.setattr(t, "has_nvidia_gpu", lambda: False)
     monkeypatch.setattr(t, "is_apple_silicon", lambda: True)
     assert t.candidate_devices("auto")[-2:] == ["mps", "cpu"]
     monkeypatch.setattr(t, "is_apple_silicon", lambda: False)

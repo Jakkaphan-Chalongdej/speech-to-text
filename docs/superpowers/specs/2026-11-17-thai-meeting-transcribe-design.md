@@ -156,3 +156,29 @@ Written next to the source file (my call — keeps results with the recording):
 - **Devices**: auto mode tries CUDA, then MPS on Apple Silicon (about 1.4× faster than CPU on
   an M5), then CPU. CPU threads default to the performance cores: on an M5, 10 threads were
   slower than 4.
+
+## v0.3.0 changes (2026-12-09): NVIDIA GPU on Windows
+
+Problem: auto mode already tried CUDA first, but on Windows it always fell back to CPU.
+ctranslate2 loads cuBLAS 12 and cuDNN 9 as separate shared libraries, and Windows ships
+neither; the NVIDIA driver alone is not enough. So "GPU support" there is a library problem,
+not a device-selection problem.
+
+- **The CUDA runtime comes from pip wheels** (`nvidia-cublas-cu12`, `nvidia-cudnn-cu12` 9.x),
+  which both publish `win_amd64` builds. No CUDA Toolkit install for the user.
+- **Fetched only on a machine that has an NVIDIA GPU**, because the two wheels are about 1 GB.
+  Detection is `ctranslate2.get_cuda_device_count()`, with `nvidia-smi -L` as the fallback.
+  Declaring them in the script's PEP 723 header instead would have cost every Windows user
+  1 GB, NVIDIA or not.
+- **How they get in**: the script re-runs itself once through
+  `uv run --with nvidia-cublas-cu12 --with nvidia-cudnn-cu12 <script> <same args>`, guarded by
+  the `TRANSCRIBE_CUDA_RUNTIME_READY` environment variable so it can never loop. uv caches the
+  wheels, so later runs start straight away. Interrupting a re-run is safe: the resume state
+  belongs to the output file, not to the process.
+- **Making them loadable**: Windows does not search a wheel's `bin` folder, so
+  `register_cuda_runtime()` calls `os.add_dll_directory()` for `nvidia/cublas/bin` and
+  `nvidia/cudnn/bin` (and prepends them to `PATH`) before faster-whisper is imported. On Linux
+  the same libraries are preloaded with `ctypes.CDLL(..., RTLD_GLOBAL)`.
+- **No effect on Mac or on PCs without an NVIDIA GPU**: `ensure_cuda_runtime()` returns at once
+  on darwin and with `--device cpu`/`mps`, and downloads nothing when no GPU is found. If the
+  GPU still fails to initialise, the existing warm-up check falls back to CPU as before.
