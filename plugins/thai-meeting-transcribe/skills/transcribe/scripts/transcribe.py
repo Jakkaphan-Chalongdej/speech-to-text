@@ -37,6 +37,7 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
 import time
@@ -55,11 +56,21 @@ DEFAULT_MODEL_REVISION = "3322777153e1f149aa2c1988db6b460c1621753c"
 CUDA_RUNTIME_PACKAGES = ("nvidia-cublas-cu12>=12,<13", "nvidia-cudnn-cu12>=9,<10")
 # Set on the re-run that already has those wheels, so it never re-runs again.
 CUDA_BOOTSTRAP_ENV = "TRANSCRIBE_CUDA_RUNTIME_READY"
+# Shared libraries ctranslate2 itself needs; the cuDNN wheel also ships huge
+# precompiled-engine libraries, which it loads by itself only when it needs them.
+CUDA_PRELOAD_PATTERNS = ("libcublas.so*", "libcublasLt.so*", "libcudnn.so*")
+
+# A run writes its pid into a lock file next to the transcript and refreshes it
+# while it works, so a second run cannot append to the same transcript at the
+# same time. A lock not refreshed for this long belongs to a dead run.
+LOCK_REFRESH_SECONDS = 30
+LOCK_STALE_SECONDS = 180
 
 # Exit codes
 EXIT_OK = 0
 EXIT_USAGE = 2
 EXIT_CONFLICT = 3
+EXIT_INTERRUPTED = 130
 
 
 # ---------------------------------------------------------------- helpers ---
@@ -87,6 +98,44 @@ def save_state(path: Path, state: dict) -> None:
     tmp = path.with_name(path.name + ".tmp")
     tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     os.replace(tmp, path)
+
+
+def lock_path_for(output: Path) -> Path:
+    return output.with_name(output.stem + ".transcribe.lock")
+
+
+def read_lock(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, json.JSONDecodeError, OSError):
+        return None
+
+
+def lock_is_active(lock: dict | None, now: float | None = None) -> bool:
+    """True while another run still refreshes this lock.
+
+    Only the heartbeat is checked, not the pid: a pid is meaningless once it has
+    been reused, and this has to work the same on Windows.
+    """
+    if not lock:
+        return False
+    now = time.time() if now is None else now
+    try:
+        return (now - float(lock.get("heartbeat", 0))) < LOCK_STALE_SECONDS
+    except (TypeError, ValueError):
+        return False
+
+
+def write_lock(path: Path, pid: int | None = None) -> None:
+    path.write_text(json.dumps({"pid": pid if pid is not None else os.getpid(),
+                                "heartbeat": time.time()}), encoding="utf-8")
+
+
+def release_lock(path: Path) -> None:
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def decide_action(output: Path, state: dict | None, model: str, force: bool) -> tuple[str, str]:
@@ -267,7 +316,12 @@ def has_nvidia_gpu() -> bool:
 
 
 def nvidia_lib_dirs() -> list[Path]:
-    """Library folders of the CUDA runtime wheels, if those are installed."""
+    """Library folders of the CUDA runtime wheels, or [] unless both are installed.
+
+    Both cuBLAS and cuDNN have to be there: with only one of them ctranslate2
+    cannot use the GPU, and a half-installed environment must not be mistaken
+    for a ready one.
+    """
     dirs = []
     for mod in ("nvidia.cublas", "nvidia.cudnn"):
         try:
@@ -275,9 +329,12 @@ def nvidia_lib_dirs() -> list[Path]:
         except Exception:
             spec = None
         if not spec or not spec.submodule_search_locations:
-            continue
+            return []
         root = Path(list(spec.submodule_search_locations)[0])
-        dirs += [d for d in (root / "bin", root / "lib") if d.is_dir()]
+        found = [d for d in (root / "bin", root / "lib") if d.is_dir()]
+        if not found:
+            return []
+        dirs += found
     return dirs
 
 
@@ -304,11 +361,12 @@ def register_cuda_runtime() -> bool:
         import ctypes
 
         for d in dirs:
-            for lib in sorted(d.glob("lib*.so*")):
-                try:
-                    ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
-                except OSError:
-                    pass
+            for pattern in CUDA_PRELOAD_PATTERNS:
+                for lib in sorted(d.glob(pattern)):
+                    try:
+                        ctypes.CDLL(str(lib), mode=ctypes.RTLD_GLOBAL)
+                    except OSError:
+                        pass
     return True
 
 
@@ -322,13 +380,61 @@ def find_uv() -> str | None:
     return None
 
 
+def run_child(cmd: list[str], env: dict) -> int:
+    """Run the GPU-ready re-run, pass signals on to it, and never leave it behind.
+
+    The child does the actual transcribing, so stopping this process must stop
+    that one too: an orphan would keep appending to the transcript while a later
+    run truncates and rewrites the same files. Ctrl-C is forwarded instead of
+    raising here, so the child gets to save its state and only one message is
+    printed.
+    """
+    proc = subprocess.Popen(cmd, env=env)
+    previous = {}
+    for name in ("SIGTERM", "SIGINT", "SIGHUP", "SIGBREAK"):
+        sig = getattr(signal, name, None)
+        if sig is None:
+            continue
+        try:
+            previous[sig] = signal.signal(sig, lambda s, _f: _forward(proc, s))
+        except (ValueError, OSError, RuntimeError):
+            pass
+    try:
+        rc = proc.wait()
+    finally:
+        for sig, old in previous.items():
+            try:
+                signal.signal(sig, old)
+            except (ValueError, OSError, RuntimeError):
+                pass
+        if proc.poll() is None:
+            _forward(proc, getattr(signal, "SIGTERM", signal.SIGABRT))
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+        rc = proc.returncode
+    # A child killed by signal N reports -N; report it the way a shell would.
+    return 128 - rc if rc is not None and rc < 0 else (rc if rc is not None else 1)
+
+
+def _forward(proc: subprocess.Popen, sig: int) -> None:
+    try:
+        proc.send_signal(sig)
+    except Exception:
+        pass
+
+
 def ensure_cuda_runtime(device: str, argv: list[str]) -> None:
     """Fetch the CUDA 12 runtime on an NVIDIA machine, then re-run this script with it.
 
     ctranslate2 needs cuBLAS 12 and cuDNN 9 next to it. Windows has neither out
     of the box, so without this the GPU load fails and the run drops to CPU.
-    The two pip wheels are about 1 GB, so they are only fetched on a machine
-    that really has an NVIDIA GPU; uv caches them, so this happens once.
+    The two pip wheels are about 1.2 GB, so they are only fetched on a machine
+    that really has an NVIDIA GPU. The download happens once, but every GPU run
+    goes through this re-run, because this process's own environment never
+    contains the wheels.
     """
     if device not in ("auto", "cuda") or sys.platform == "darwin":
         return
@@ -341,19 +447,20 @@ def ensure_cuda_runtime(device: str, argv: list[str]) -> None:
         print("[transcribe] NVIDIA GPU found, but uv could not be located to add the "
               "CUDA runtime; continuing on CPU", flush=True)
         return
-    print("[transcribe] NVIDIA GPU found; adding the CUDA 12 runtime it needs "
-          "(cuBLAS + cuDNN, about 1 GB, downloaded once)", flush=True)
+    print("[transcribe] NVIDIA GPU found; starting again with the CUDA 12 runtime it needs "
+          "(cuBLAS + cuDNN; about 1.2 GB downloaded the first time, then reused from the "
+          "uv cache)", flush=True)
     cmd = [uv, "run"]
     for pkg in CUDA_RUNTIME_PACKAGES:
         cmd += ["--with", pkg]
     cmd += [str(Path(__file__).resolve()), *argv]
     try:
-        proc = subprocess.run(cmd, env={**os.environ, CUDA_BOOTSTRAP_ENV: "1"})
+        rc = run_child(cmd, {**os.environ, CUDA_BOOTSTRAP_ENV: "1"})
     except OSError as e:
         print(f"[transcribe] could not add the CUDA runtime ({e}); continuing on CPU",
               flush=True)
         return
-    raise SystemExit(proc.returncode)
+    raise SystemExit(rc)
 
 
 def candidate_devices(device: str) -> list[str]:
@@ -403,7 +510,7 @@ def load_model(model_name: str, device: str, threads: int, revision: str | None 
     raise RuntimeError("no usable device")
 
 
-def transcribe(args: argparse.Namespace) -> int:
+def transcribe(args: argparse.Namespace, argv: list[str]) -> int:
     src = Path(args.input).expanduser().resolve()
     if not src.is_file():
         print(f"[transcribe] input file not found: {src}", file=sys.stderr)
@@ -425,7 +532,27 @@ def transcribe(args: argparse.Namespace) -> int:
         print(f"[transcribe] DONE output={output}", flush=True)
         return EXIT_OK
 
-    if action == "fresh":
+    lpath = lock_path_for(output)
+    lock = read_lock(lpath)
+    if lock_is_active(lock):
+        print(f"[transcribe] ERROR: another run (pid {lock.get('pid')}) is already writing "
+              f"{output}. Wait for it to finish, or stop it, then run this again.",
+              file=sys.stderr)
+        return EXIT_CONFLICT
+
+    # Only now, with the input and the transcript checked, is it worth fetching
+    # a gigabyte of CUDA libraries and starting over.
+    ensure_cuda_runtime(args.device, argv)
+    write_lock(lpath)
+    try:
+        return transcribe_audio(args, src, output, spath, state, action == "fresh")
+    finally:
+        release_lock(lpath)
+
+
+def transcribe_audio(args: argparse.Namespace, src: Path, output: Path, spath: Path,
+                     state: dict | None, fresh: bool) -> int:
+    if fresh:
         output.parent.mkdir(parents=True, exist_ok=True)
         output.write_bytes(b"")
         state = {
@@ -440,6 +567,9 @@ def transcribe(args: argparse.Namespace) -> int:
         save_state(spath, state)
     else:
         truncate_to_committed(output, state)
+
+    lpath = lock_path_for(output)
+    last_beat = time.time()
 
     from faster_whisper import decode_audio
 
@@ -488,6 +618,9 @@ def transcribe(args: argparse.Namespace) -> int:
             state["done_until"] = end
             state["bytes"] = out.tell()
             save_state(spath, state)
+            if time.time() - last_beat >= LOCK_REFRESH_SECONDS:
+                last_beat = time.time()
+                write_lock(lpath)
 
             now = time.monotonic()
             if now - last_report >= 5 or end >= total:
@@ -533,8 +666,20 @@ def main(argv: list[str] | None = None) -> int:
                    help="keep raw Whisper text (no repeat/foreign-script cleanup)")
     p.add_argument("--force", action="store_true", help="discard any existing transcript and start over")
     args = p.parse_args(argv)
-    ensure_cuda_runtime(args.device, list(argv) if argv is not None else sys.argv[1:])
-    return transcribe(args)
+    forwarded = list(argv) if argv is not None else sys.argv[1:]
+
+    # A plain SIGTERM would skip the cleanup that releases the lock file, so turn
+    # it into an ordinary exit.
+    try:
+        signal.signal(signal.SIGTERM, lambda *_: sys.exit(EXIT_INTERRUPTED))
+    except (ValueError, OSError, RuntimeError):
+        pass
+    try:
+        return transcribe(args, forwarded)
+    except KeyboardInterrupt:
+        print("\n[transcribe] stopped. Run the same command again to carry on "
+              "from where it stopped.", flush=True)
+        return EXIT_INTERRUPTED
 
 
 if __name__ == "__main__":
